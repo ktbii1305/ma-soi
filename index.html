@@ -494,6 +494,17 @@
       return `demtrangmau-${code.replace(/[^A-Z0-9]/gi, '').toLowerCase()}`;
     }
 
+    const PEER_OPTS = {
+      debug: 0,
+      config: {
+        iceServers: [
+          { urls: 'stun:stun.l.google.com:19302' },
+          { urls: 'stun:stun1.l.google.com:19302' },
+          { urls: 'stun:stun.cloudflare.com:3478' }
+        ]
+      }
+    };
+
     function broadcastState() {
       if (!state.isHost) return;
       const payload = { type: 'SYNC_STATE', room: state.room };
@@ -519,7 +530,7 @@
       }
       updateConnBadge('Đang mở phòng Online...', 'info');
       try {
-        const peer = new Peer(peerIdForRoom(state.roomCode));
+        const peer = new Peer(peerIdForRoom(state.roomCode), PEER_OPTS);
         state.peer = peer;
 
         peer.on('open', () => {
@@ -570,9 +581,35 @@
           });
         });
 
-        peer.on('error', () => {
-          updateConnBadge('Chỉ dùng Offline/Bot (Mạng chặn P2P)', 'warn');
-          showToast('Không thể kết nối máy chủ P2P từ môi trường này. Bạn vẫn có thể test bằng Bot hoặc tải file về mở trình duyệt!', 'warn');
+        peer.on('disconnected', () => {
+          if (state.peer !== peer || peer.destroyed) return;
+          updateConnBadge('Mất kết nối, đang nối lại...', 'warn');
+          setTimeout(() => {
+            if (state.peer === peer && !peer.destroyed && peer.disconnected) {
+              try { peer.reconnect(); } catch (e) {}
+            }
+          }, 1000);
+        });
+
+        peer.on('error', (err) => {
+          const t = err && err.type;
+          if (t === 'peer-unavailable') return;
+          if (t === 'unavailable-id') {
+            updateConnBadge('Mã phòng đang bị giữ, thử lại...', 'warn');
+            setTimeout(() => {
+              if (state.peer !== peer) return;
+              try { peer.destroy(); } catch (e) {}
+              state.peer = null;
+              initHostPeer();
+            }, 4000);
+            return;
+          }
+          if (t === 'network' || t === 'server-error' || t === 'socket-error' || t === 'socket-closed') {
+            updateConnBadge('Mất kết nối, đang nối lại...', 'warn');
+            return;
+          }
+          updateConnBadge('Lỗi kết nối P2P', 'error');
+          showToast('Lỗi kết nối P2P (' + (t || 'không rõ') + '). Thử tải lại trang hoặc đổi mạng.', 'warn');
         });
       } catch (e) {
         updateConnBadge('Chế độ Offline / Chơi thử', 'warn');
@@ -586,20 +623,28 @@
       }
       showToast('Đang kết nối tới phòng...', 'info');
       try {
-        const peer = new Peer();
+        const peer = new Peer(PEER_OPTS);
         state.peer = peer;
         peer.on('open', (myId) => {
           state.myId = myId;
           const conn = peer.connect(peerIdForRoom(code), { reliable: true });
           state.hostConn = conn;
+          const openTimer = setTimeout(() => {
+            if (!conn.open && state.hostConn === conn) {
+              showToast('Đã thấy phòng nhưng không nối được tới máy Chủ phòng. Hai bên thử dùng chung wifi hoặc đổi sang mạng khác.', 'error');
+            }
+          }, 15000);
+          conn.on('error', () => {});
 
           conn.on('open', () => {
+            clearTimeout(openTimer);
             conn.send({ type: 'JOIN_REQUEST', name });
           });
 
           conn.on('data', (data) => {
             if (!data || !data.type) return;
             if (data.type === 'JOIN_ACCEPTED') {
+              joinHostPeer.tries = 0;
               state.roomCode = code;
               state.room = data.room;
               state.screen = state.room.phase === 'lobby' ? 'lobby' : 'game';
@@ -620,8 +665,23 @@
           });
         });
 
-        peer.on('error', () => {
-          showToast('Không tìm thấy phòng này. Kiểm tra lại mã phòng hoặc đảm bảo Chủ phòng đang mở web.', 'error');
+        peer.on('error', (err) => {
+          const t = err && err.type;
+          if (t === 'peer-unavailable') {
+            if ((joinHostPeer.tries || 0) < 3) {
+              joinHostPeer.tries = (joinHostPeer.tries || 0) + 1;
+              showToast('Chưa thấy phòng, đang thử lại (' + joinHostPeer.tries + '/3)...', 'warn');
+              setTimeout(() => {
+                try { peer.destroy(); } catch (e) {}
+                if (state.peer === peer) joinHostPeer(code, name);
+              }, 2500);
+              return;
+            }
+            joinHostPeer.tries = 0;
+            showToast('Không tìm thấy phòng ' + code + '. Nhờ Chủ phòng mở lại trang game (giữ màn hình sáng) rồi thử lại.', 'error');
+          } else {
+            showToast('Lỗi kết nối (' + (t || 'không rõ') + '). Thử tải lại trang hoặc đổi mạng.', 'error');
+          }
         });
       } catch (e) {
         showToast('Lỗi kết nối phòng.', 'error');
@@ -1622,6 +1682,8 @@
         const name = $('guest-name').value.trim() || 'Người chơi';
         state.isHost = false;
         state.myName = name;
+        if (state.peer) { try { state.peer.destroy(); } catch (err) {} state.peer = null; }
+        joinHostPeer.tries = 0;
         joinHostPeer(code, name);
       });
 
@@ -1841,6 +1903,14 @@
         }
       });
     }
+
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState !== 'visible') return;
+      const p = state.peer;
+      if (p && !p.destroyed && p.disconnected) {
+        try { p.reconnect(); } catch (e) {}
+      }
+    });
 
     window.addEventListener('DOMContentLoaded', () => {
       setupEvents();
