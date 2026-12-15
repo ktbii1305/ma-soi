@@ -7,7 +7,7 @@
   <title>Đêm Trăng Máu — Chơi Ma Sói Online Cùng Bạn Bè</title>
   <script src="https://cdn.tailwindcss.com/3.4.17"></script>
   <script src="https://unpkg.com/lucide@0.460.0/dist/umd/lucide.min.js"></script>
-  <script src="https://unpkg.com/peerjs@1.5.4/dist/peerjs.min.js"></script>
+  <script src="https://unpkg.com/mqtt@5.10.1/dist/mqtt.min.js"></script>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin="">
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&amp;display=swap" rel="stylesheet">
@@ -126,7 +126,7 @@
                 <div class="p-3 rounded-xl border border-slate-700 bg-slate-900/70 peer-checked:border-red-500 peer-checked:bg-red-950/30 transition h-full">
                   <div class="flex items-center gap-2 font-semibold text-sm text-white mb-0.5">
                     <svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" data-lucide="globe" class="lucide lucide-globe w-4 h-4 text-emerald-400"><circle cx="12" cy="12" r="10"></circle><path d="M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20"></path><path d="M2 12h20"></path></svg>
-                    Online qua Link (P2P)
+                    Online qua Link
                   </div>
                   <p class="text-xs text-slate-400">Mời bạn bè ở xa vào link để chơi trên nhiều máy.</p>
                 </div>
@@ -374,6 +374,7 @@
       peer: null,
       connections: {},
       hostConn: null,
+      mq: null,
       room: {
         players: [],
         roleCounts: { werewolf: 2, alpha_wolf: 0, villager: 2, seer: 1, guard: 1, witch: 0, hunter: 0, cupid: 0, fool: 0 },
@@ -490,202 +491,238 @@
       return a;
     }
 
-    function peerIdForRoom(code) {
-      return `demtrangmau-${code.replace(/[^A-Z0-9]/gi, '').toLowerCase()}`;
+    // ===== Kết nối online qua máy chủ chuyển tiếp MQTT (không cần P2P) =====
+    const BROKERS = ['wss://broker.emqx.io:8084/mqtt', 'wss://broker.hivemq.com:8884/mqtt'];
+    const TOPIC_ROOT = 'demtrangmau/v2/';
+
+    function roomKey(code) {
+      return code.replace(/[^A-Z0-9]/gi, '').toUpperCase();
+    }
+    function topicOf(code, sub) {
+      return TOPIC_ROOT + roomKey(code) + '/' + sub;
+    }
+    function randId(prefix) {
+      return prefix + Math.random().toString(36).slice(2, 10) + Date.now().toString(36).slice(-4);
     }
 
-    const PEER_OPTS = {
-      debug: 0,
-      config: {
-        iceServers: [
-          { urls: 'stun:stun.l.google.com:19302' },
-          { urls: 'stun:stun1.l.google.com:19302' },
-          { urls: 'stun:stun.cloudflare.com:3478' }
-        ]
-      }
-    };
+    function connectBroker(opts, onFirstConnect) {
+      return new Promise((resolve) => {
+        if (typeof mqtt === 'undefined') { resolve(null); return; }
+        let idx = 0;
+        const tryNext = () => {
+          if (idx >= BROKERS.length) { resolve(null); return; }
+          const url = BROKERS[idx++];
+          let done = false;
+          let client;
+          try {
+            client = mqtt.connect(url, Object.assign({ reconnectPeriod: 2000, connectTimeout: 8000, keepalive: 20 }, opts));
+          } catch (e) { tryNext(); return; }
+          const timer = setTimeout(() => {
+            if (done) return;
+            done = true;
+            try { client.end(true); } catch (e) {}
+            tryNext();
+          }, 9000);
+          client.once('connect', () => {
+            if (done) return;
+            done = true;
+            clearTimeout(timer);
+            resolve(client);
+          });
+          client.on('error', () => {});
+        };
+        tryNext();
+      });
+    }
+
+    function pub(topic, obj, retain) {
+      const c = state.mq;
+      if (!c) return;
+      try { c.publish(topic, JSON.stringify(obj), { qos: 1, retain: !!retain }); } catch (e) {}
+    }
 
     function broadcastState() {
-      if (!state.isHost) return;
-      const payload = { type: 'SYNC_STATE', room: state.room };
-      Object.values(state.connections).forEach((conn) => {
-        if (conn && conn.open) {
-          try { conn.send(payload); } catch (e) {}
-        }
-      });
+      if (!state.isHost || !state.mq) return;
+      pub(topicOf(state.roomCode, 'state'), { type: 'SYNC_STATE', code: state.roomCode, t: Date.now(), room: state.room }, true);
     }
 
     function sendToHost(payload) {
       if (state.isHost) {
         handleActionFromPlayer(state.myId, payload);
-      } else if (state.hostConn && state.hostConn.open) {
-        try { state.hostConn.send(payload); } catch (e) {}
+      } else if (state.mq) {
+        pub(topicOf(state.roomCode, 'up'), Object.assign({}, payload, { from: state.myId }));
       }
     }
 
-    function initHostPeer() {
-      if (state.connMode === 'local' || typeof Peer === 'undefined') {
+    function closeNet() {
+      if (state.mq) {
+        const c = state.mq;
+        state.mq = null;
+        try {
+          if (state.isHost) c.publish(topicOf(state.roomCode, 'state'), '', { qos: 1, retain: true });
+        } catch (e) {}
+        setTimeout(() => { try { c.end(); } catch (e) {} }, 300);
+      }
+    }
+
+    async function initHostPeer() {
+      if (state.connMode === 'local') {
         updateConnBadge('Chế độ Offline / Chơi thử', 'warn');
         return;
       }
       updateConnBadge('Đang mở phòng Online...', 'info');
-      try {
-        const peer = new Peer(peerIdForRoom(state.roomCode), PEER_OPTS);
-        state.peer = peer;
+      const code = state.roomCode;
+      const client = await connectBroker({ clientId: randId('dtmh_'), clean: false });
+      if (state.roomCode !== code || !state.isHost) { if (client) client.end(true); return; }
+      if (!client) {
+        updateConnBadge('Không kết nối được máy chủ — chơi Offline/Bot', 'error');
+        showToast('Không kết nối được máy chủ phòng. Thử đổi mạng (wifi/4G) rồi tạo lại phòng.', 'error');
+        return;
+      }
+      state.mq = client;
+      client.subscribe(topicOf(code, 'up'), { qos: 1 });
+      client.on('message', (topic, buf) => {
+        if (state.mq !== client) return;
+        let data;
+        try { data = JSON.parse(buf.toString()); } catch (e) { return; }
+        if (!data || !data.type || typeof data.from !== 'string') return;
+        onHostMessage(data);
+      });
+      client.on('connect', () => {
+        if (state.mq !== client) return;
+        updateConnBadge('Online (Sẵn sàng mời bạn)', 'success');
+        broadcastState();
+      });
+      client.on('offline', () => { if (state.mq === client) updateConnBadge('Mất mạng, đang nối lại...', 'warn'); });
+      client.on('reconnect', () => { if (state.mq === client) updateConnBadge('Đang nối lại...', 'warn'); });
+      updateConnBadge('Online (Sẵn sàng mời bạn)', 'success');
+      broadcastState();
+    }
 
-        peer.on('open', () => {
-          updateConnBadge('Online (Sẵn sàng mời bạn)', 'success');
-        });
+    const kickedIds = new Set();
 
-        peer.on('connection', (conn) => {
-          conn.on('data', (data) => {
-            if (!data || !data.type) return;
-            if (data.type === 'JOIN_REQUEST') {
-              if (state.room.phase !== 'lobby') {
-                conn.send({ type: 'JOIN_REJECTED', reason: 'Trận đấu đã bắt đầu!' });
-                return;
-              }
-              const pid = conn.peer;
-              state.connections[pid] = conn;
-              const exists = state.room.players.find((p) => p.id === pid);
-              if (!exists) {
-                state.room.players.push({
-                  id: pid,
-                  name: (data.name || 'Người chơi').slice(0, 20),
-                  isHost: false,
-                  isBot: false,
-                  alive: true,
-                  roleId: null,
-                  loverWithId: null
-                });
-                showToast(`${data.name} đã vào phòng!`, 'success');
-              }
-              conn.send({ type: 'JOIN_ACCEPTED', playerId: pid, room: state.room });
-              broadcastState();
-              renderAll();
-            } else {
-              handleActionFromPlayer(conn.peer, data);
-            }
-          });
-
-          conn.on('close', () => {
-            const pid = conn.peer;
-            delete state.connections[pid];
-            if (state.room.phase === 'lobby') {
-              const p = state.room.players.find((x) => x.id === pid);
-              if (p) showToast(`${p.name} đã rời phòng.`, 'warn');
-              state.room.players = state.room.players.filter((x) => x.id !== pid);
-              broadcastState();
-              renderAll();
-            }
-          });
-        });
-
-        peer.on('disconnected', () => {
-          if (state.peer !== peer || peer.destroyed) return;
-          updateConnBadge('Mất kết nối, đang nối lại...', 'warn');
-          setTimeout(() => {
-            if (state.peer === peer && !peer.destroyed && peer.disconnected) {
-              try { peer.reconnect(); } catch (e) {}
-            }
-          }, 1000);
-        });
-
-        peer.on('error', (err) => {
-          const t = err && err.type;
-          if (t === 'peer-unavailable') return;
-          if (t === 'unavailable-id') {
-            updateConnBadge('Mã phòng đang bị giữ, thử lại...', 'warn');
-            setTimeout(() => {
-              if (state.peer !== peer) return;
-              try { peer.destroy(); } catch (e) {}
-              state.peer = null;
-              initHostPeer();
-            }, 4000);
+    function onHostMessage(data) {
+      const r = state.room;
+      const pid = data.from.slice(0, 40);
+      if (data.type === 'JOIN_REQUEST') {
+        if (kickedIds.has(pid)) {
+          pub(topicOf(state.roomCode, 'to/' + pid), { type: 'JOIN_REJECTED', reason: 'Bạn đã bị mời ra khỏi phòng.' });
+          return;
+        }
+        const exists = r.players.find((p) => p.id === pid);
+        if (!exists) {
+          if (r.phase !== 'lobby') {
+            pub(topicOf(state.roomCode, 'to/' + pid), { type: 'JOIN_REJECTED', reason: 'Trận đấu đã bắt đầu, chờ ván sau nhé!' });
             return;
           }
-          if (t === 'network' || t === 'server-error' || t === 'socket-error' || t === 'socket-closed') {
-            updateConnBadge('Mất kết nối, đang nối lại...', 'warn');
-            return;
+          const name = String(data.name || 'Người chơi').trim().slice(0, 20) || 'Người chơi';
+          r.players.push({ id: pid, name, isHost: false, isBot: false, alive: true, roleId: null, loverWithId: null });
+          showToast(`${name} đã vào phòng!`, 'success');
+          renderAll();
+        }
+        broadcastState();
+      } else if (data.type === 'LEAVE') {
+        if (r.phase === 'lobby') {
+          const p = r.players.find((x) => x.id === pid);
+          if (p) {
+            showToast(`${p.name} đã rời phòng.`, 'warn');
+            r.players = r.players.filter((x) => x.id !== pid);
+            broadcastState();
+            renderAll();
           }
-          updateConnBadge('Lỗi kết nối P2P', 'error');
-          showToast('Lỗi kết nối P2P (' + (t || 'không rõ') + '). Thử tải lại trang hoặc đổi mạng.', 'warn');
-        });
-      } catch (e) {
-        updateConnBadge('Chế độ Offline / Chơi thử', 'warn');
+        }
+      } else {
+        handleActionFromPlayer(pid, data);
       }
     }
 
-    function joinHostPeer(code, name) {
-      if (typeof Peer === 'undefined') {
-        showToast('Trình duyệt chưa tải được thư viện kết nối P2P.', 'error');
+    function getGuestId(code) {
+      const key = 'dtm-id-' + roomKey(code);
+      try {
+        const v = sessionStorage.getItem(key);
+        if (v) return v;
+        const n = randId('g_');
+        sessionStorage.setItem(key, n);
+        return n;
+      } catch (e) {
+        return randId('g_');
+      }
+    }
+
+    async function joinHostPeer(code, name) {
+      closeNet();
+      showToast('Đang kết nối tới phòng...', 'info');
+      const myId = getGuestId(code);
+      state.myId = myId;
+      state.roomCode = code;
+      const leaveTopic = topicOf(code, 'up');
+      const client = await connectBroker({
+        clientId: randId('dtmg_'),
+        clean: true,
+        will: { topic: leaveTopic, payload: JSON.stringify({ type: 'LEAVE', from: myId }), qos: 1, retain: false }
+      });
+      if (!client) {
+        showToast('Không kết nối được máy chủ phòng. Thử đổi mạng (wifi/4G) rồi thử lại.', 'error');
         return;
       }
-      showToast('Đang kết nối tới phòng...', 'info');
-      try {
-        const peer = new Peer(PEER_OPTS);
-        state.peer = peer;
-        peer.on('open', (myId) => {
-          state.myId = myId;
-          const conn = peer.connect(peerIdForRoom(code), { reliable: true });
-          state.hostConn = conn;
-          const openTimer = setTimeout(() => {
-            if (!conn.open && state.hostConn === conn) {
-              showToast('Đã thấy phòng nhưng không nối được tới máy Chủ phòng. Hai bên thử dùng chung wifi hoặc đổi sang mạng khác.', 'error');
-            }
-          }, 15000);
-          conn.on('error', () => {});
-
-          conn.on('open', () => {
-            clearTimeout(openTimer);
-            conn.send({ type: 'JOIN_REQUEST', name });
-          });
-
-          conn.on('data', (data) => {
-            if (!data || !data.type) return;
-            if (data.type === 'JOIN_ACCEPTED') {
-              joinHostPeer.tries = 0;
-              state.roomCode = code;
-              state.room = data.room;
-              state.screen = state.room.phase === 'lobby' ? 'lobby' : 'game';
-              updateConnBadge('Đã kết nối với Chủ phòng', 'success');
-              renderAll();
-            } else if (data.type === 'JOIN_REJECTED') {
-              showToast(data.reason || 'Không thể vào phòng.', 'error');
-            } else if (data.type === 'SYNC_STATE') {
-              state.room = data.room;
-              state.screen = state.room.phase === 'lobby' ? 'lobby' : 'game';
-              renderAll();
-            }
-          });
-
-          conn.on('close', () => {
-            showToast('Mất kết nối với Chủ phòng.', 'error');
-            updateConnBadge('Mất kết nối', 'error');
-          });
-        });
-
-        peer.on('error', (err) => {
-          const t = err && err.type;
-          if (t === 'peer-unavailable') {
-            if ((joinHostPeer.tries || 0) < 3) {
-              joinHostPeer.tries = (joinHostPeer.tries || 0) + 1;
-              showToast('Chưa thấy phòng, đang thử lại (' + joinHostPeer.tries + '/3)...', 'warn');
-              setTimeout(() => {
-                try { peer.destroy(); } catch (e) {}
-                if (state.peer === peer) joinHostPeer(code, name);
-              }, 2500);
-              return;
-            }
-            joinHostPeer.tries = 0;
-            showToast('Không tìm thấy phòng ' + code + '. Nhờ Chủ phòng mở lại trang game (giữ màn hình sáng) rồi thử lại.', 'error');
-          } else {
-            showToast('Lỗi kết nối (' + (t || 'không rõ') + '). Thử tải lại trang hoặc đổi mạng.', 'error');
+      state.mq = client;
+      let gotState = false;
+      let joined = false;
+      const stateTopic = topicOf(code, 'state');
+      const myTopic = topicOf(code, 'to/' + myId);
+      client.subscribe([stateTopic, myTopic], { qos: 1 });
+      const sendJoin = () => pub(leaveTopic, { type: 'JOIN_REQUEST', from: myId, name });
+      sendJoin();
+      const retry = setInterval(() => {
+        if (state.mq !== client || joined) { clearInterval(retry); return; }
+        sendJoin();
+      }, 3000);
+      setTimeout(() => {
+        if (state.mq === client && !gotState) {
+          showToast('Không tìm thấy phòng ' + code + '. Kiểm tra lại mã, hoặc nhờ Chủ phòng mở lại trang game.', 'error');
+        }
+      }, 9000);
+      client.on('connect', () => { if (state.mq === client) { updateConnBadge('Đã kết nối với Chủ phòng', 'success'); sendJoin(); } });
+      client.on('offline', () => { if (state.mq === client) updateConnBadge('Mất mạng, đang nối lại...', 'warn'); });
+      client.on('message', (topic, buf) => {
+        if (state.mq !== client) return;
+        const txt = buf.toString();
+        if (!txt) {
+          if (topic === stateTopic && gotState) {
+            showToast('Chủ phòng đã đóng phòng.', 'warn');
+            updateConnBadge('Phòng đã đóng', 'error');
           }
-        });
-      } catch (e) {
-        showToast('Lỗi kết nối phòng.', 'error');
-      }
+          return;
+        }
+        let data;
+        try { data = JSON.parse(txt); } catch (e) { return; }
+        if (!data || !data.type) return;
+        if (topic === myTopic && data.type === 'JOIN_REJECTED') {
+          clearInterval(retry);
+          showToast(data.reason || 'Không thể vào phòng.', 'error');
+          closeNet();
+          state.screen = 'landing';
+          renderAll();
+          return;
+        }
+        if (topic === stateTopic && data.type === 'SYNC_STATE' && data.room && Array.isArray(data.room.players)) {
+          gotState = true;
+          const wasPhase = state.room.phase;
+          state.room = data.room;
+          if (state.room.players.some((p) => p.id === myId)) {
+            if (!joined) {
+              joined = true;
+              clearInterval(retry);
+              updateConnBadge('Đã kết nối với Chủ phòng', 'success');
+              showToast('Đã vào phòng!', 'success');
+            }
+          }
+          state.screen = state.room.phase === 'lobby' ? 'lobby' : 'game';
+          if (state.room.phase === 'day_vote' && wasPhase !== 'day_vote') startDayTimer();
+          if (state.room.phase !== 'day_vote') stopDayTimer();
+          renderAll();
+        }
+      });
     }
 
     function updateConnBadge(text, tone) {
@@ -1234,7 +1271,7 @@
         li.innerHTML = `
           <div class="flex items-center gap-2.5 min-w-0">
             <span class="w-7 h-7 rounded-full flex items-center justify-center text-xs font-bold ${p.isHost ? 'bg-amber-500/20 text-amber-300 border border-amber-500/40' : 'bg-slate-800 text-slate-300'}">
-              ${p.isHost ? '👑' : (p.isBot ? '🤖' : p.name.charAt(0).toUpperCase())}
+              ${p.isHost ? '👑' : (p.isBot ? '🤖' : escapeHtml(p.name.charAt(0).toUpperCase()))}
             </span>
             <span class="text-sm font-medium text-white truncate">${escapeHtml(p.name)}</span>
             ${p.id === state.myId ? '<span class="text-[10px] px-1.5 py-0.5 rounded bg-indigo-950 text-indigo-300 border border-indigo-700/50">Bạn</span>' : ''}
@@ -1327,7 +1364,7 @@
 
     function renderGame() {
       const r = state.room;
-      const me = r.players.find((p) => p.id === state.myId) || r.players[0];
+      const me = r.players.find((p) => p.id === state.myId) || null;
       const myRole = getRole(me?.roleId);
 
       const banner = $('phase-banner');
@@ -1384,7 +1421,10 @@
       }
 
       const roleCard = $('my-role-card');
-      if (state.roleCardHidden) {
+      if (!me) {
+        roleCard.className = 'rounded-xl p-4 border border-slate-700/80 bg-slate-900/90';
+        roleCard.innerHTML = `<p class="text-sm font-semibold text-slate-300">👀 Bạn đang xem trận đấu</p><p class="text-xs text-slate-400 mt-1">Trận đã bắt đầu trước khi bạn vào, chờ ván sau nhé.</p>`;
+      } else if (state.roleCardHidden) {
         roleCard.className = 'rounded-xl p-5 border border-slate-700 role-card-hidden text-center cursor-pointer';
         roleCard.innerHTML = `<p class="text-sm font-semibold text-slate-300">🙈 Vai trò đang được ẩn</p><p class="text-xs text-slate-400 mt-1">Bấm "Ẩn/Hiện" để xem lại bài của bạn</p>`;
       } else {
@@ -1682,8 +1722,6 @@
         const name = $('guest-name').value.trim() || 'Người chơi';
         state.isHost = false;
         state.myName = name;
-        if (state.peer) { try { state.peer.destroy(); } catch (err) {} state.peer = null; }
-        joinHostPeer.tries = 0;
         joinHostPeer(code, name);
       });
 
@@ -1716,10 +1754,13 @@
 
       $('btn-leave-room').addEventListener('click', () => {
         stopDayTimer();
-        if (state.peer) {
-          try { state.peer.destroy(); } catch (e) {}
-          state.peer = null;
+        if (state.mq && !state.isHost) {
+          pub(topicOf(state.roomCode, 'up'), { type: 'LEAVE', from: state.myId });
         }
+        closeNet();
+        state.isHost = false;
+        state.room.phase = 'lobby';
+        state.room.logs = [];
         state.connections = {};
         state.hostConn = null;
         state.screen = 'landing';
@@ -1748,9 +1789,9 @@
         if (!btn || !state.isHost) return;
         const pid = btn.getAttribute('data-kick');
         state.room.players = state.room.players.filter((p) => p.id !== pid);
-        if (state.connections[pid]) {
-          try { state.connections[pid].close(); } catch (err) {}
-          delete state.connections[pid];
+        if (!pid.startsWith('bot-')) {
+          kickedIds.add(pid);
+          pub(topicOf(state.roomCode, 'to/' + pid), { type: 'JOIN_REJECTED', reason: 'Bạn đã bị mời ra khỏi phòng.' });
         }
         broadcastState();
         renderAll();
@@ -1906,10 +1947,9 @@
 
     document.addEventListener('visibilitychange', () => {
       if (document.visibilityState !== 'visible') return;
-      const p = state.peer;
-      if (p && !p.destroyed && p.disconnected) {
-        try { p.reconnect(); } catch (e) {}
-      }
+      const c = state.mq;
+      if (c && !c.connected) { try { c.reconnect(); } catch (e) {} }
+      if (c && state.isHost) broadcastState();
     });
 
     window.addEventListener('DOMContentLoaded', () => {
